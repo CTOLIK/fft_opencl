@@ -1,356 +1,271 @@
+// Минимальный Win32-интерфейс: открыть PNG, прямое/обратное FFT, сохранить результат.
 #define NOMINMAX
 #include <windows.h>
 #include <commdlg.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 
 #include "image.h"
 #include "fft_cl.h"
-#include "Resource.h"
 #include "third_party/stb_image.h"
 #include "third_party/stb_image_write.h"
 
 namespace {
-constexpr int kMaxLoadString = 100;
+// Идентификаторы команд меню. Ресурсный файл для меню больше не нужен.
+enum Command { Open = 1, Save, Forward, Inverse, Reset, Exit };
+constexpr wchar_t kWindowClass[] = L"SimpleFFTWindow";
 
-HINSTANCE g_hInst = nullptr;
-WCHAR g_title[kMaxLoadString] = {};
-WCHAR g_windowClass[kMaxLoadString] = {};
+Image original, restored;
+ComplexVec values;              // Исходные пиксели, затем спектр после прямого FFT.
+int sourceW = 0, sourceH = 0;    // Настоящий размер изображения.
+int fftW = 0, fftH = 0;          // Размер после дополнения до степени двойки.
+bool transformed = false;        // Защита от случайного повторного прямого FFT.
+double forwardMs = 0, inverseMs = 0;
+double mse = -1, psnr = -1;
+int maxError = -1;
 
-Image g_input;
-Image g_output;
-ComplexVec g_spectrum;
-int g_origW = 0;
-int g_origH = 0;
-int g_padW = 0;
-int g_padH = 0;
-double g_msFwd = 0.0;
-double g_msInv = 0.0;
-double g_psnr = -1.0;
-double g_mse = -1.0;
-int g_maxErr = -1;
-
-ATOM MyRegisterClass(HINSTANCE instance);
-BOOL InitInstance(HINSTANCE instance, int cmdShow);
-LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
-INT_PTR CALLBACK About(HWND dlg, UINT message, WPARAM wParam, LPARAM lParam);
-
-void ResetSpectrum() {
-    g_spectrum.assign(static_cast<size_t>(g_padW) * static_cast<size_t>(g_padH), Complex(0.0, 0.0));
-    for (int y = 0; y < g_origH; ++y) {
-        for (int x = 0; x < g_origW; ++x) {
-            g_spectrum[static_cast<size_t>(y) * g_padW + x] =
-                Complex(g_input.pixels[static_cast<size_t>(y) * g_origW + x] / 255.0, 0.0);
-        }
-    }
+// Заполняет FFT-буфер яркостью [0,1], а добавленную область — нулями.
+void ResetData() {
+    values.assign(static_cast<size_t>(fftW) * fftH, Complex{});
+    for (int y = 0; y < sourceH; ++y)
+        for (int x = 0; x < sourceW; ++x)
+            values[static_cast<size_t>(y) * fftW + x] =
+                Complex(original.pixels[static_cast<size_t>(y) * sourceW + x] / 255.0, 0.0);
+    transformed = false;
+    restored = {};
+    mse = psnr = -1;
+    maxError = -1;
 }
 
-void OpenImage(HWND hwnd) {
-    OPENFILENAMEW ofn{};
-    WCHAR file[MAX_PATH] = L"";
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"PNG Files\0*.png\0All Files\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameW(&ofn)) return;
+// Показывает стандартный диалог Windows и загружает изображение как grayscale.
+void OpenImage(HWND window) {
+    OPENFILENAMEW dialog{};
+    WCHAR path[MAX_PATH]{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = window;
+    dialog.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0";
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&dialog)) return;
 
     char utf8[MAX_PATH * 3]{};
-    WideCharToMultiByte(CP_UTF8, 0, file, -1, utf8, sizeof(utf8), nullptr, nullptr);
-
+    WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), nullptr, nullptr);
     int w = 0, h = 0, channels = 0;
     unsigned char* pixels = stbi_load(utf8, &w, &h, &channels, 1);
     if (!pixels) {
-        MessageBoxW(hwnd, L"Не удалось открыть PNG.", L"Ошибка", MB_ICONERROR);
+        MessageBoxW(window, L"Не удалось загрузить изображение.", L"Ошибка", MB_ICONERROR);
         return;
     }
 
-    g_origW = w;
-    g_origH = h;
-    g_padW = NextPow2(w);
-    g_padH = NextPow2(h);
-    g_input.LoadFromGrayscale(pixels, w, h);
+    sourceW = w;
+    sourceH = h;
+    fftW = NextPow2(w);
+    fftH = NextPow2(h);
+    original.LoadFromGrayscale(pixels, w, h);
     stbi_image_free(pixels);
-
-    ResetSpectrum();
-    g_output = Image{};
-    g_msFwd = g_msInv = 0.0;
-    g_psnr = g_mse = -1.0;
-    g_maxErr = -1;
-    InvalidateRect(hwnd, nullptr, TRUE);
+    ResetData();
+    forwardMs = inverseMs = 0;
+    InvalidateRect(window, nullptr, TRUE);
 }
 
-void DoForward(HWND hwnd) {
-    if (g_spectrum.empty()) {
-        MessageBoxW(hwnd, L"Сначала откройте картинку.", L"Информация", MB_ICONINFORMATION);
+// Прямое преобразование заменяет исходный массив его комплексным спектром.
+void ForwardFFT(HWND window) {
+    if (values.empty() || transformed) {
+        MessageBoxW(window, transformed ? L"Уже преобразовано. Сначала выберите «Сброс»." : L"Сначала откройте изображение.",
+            L"Информация", MB_ICONINFORMATION);
         return;
     }
-
-    const auto start = std::chrono::high_resolution_clock::now();
-    if (!FFT2D_OpenCL(g_spectrum, g_padW, g_padH, false)) {
-        MessageBoxA(hwnd, LastOpenCLError(), "OpenCL", MB_ICONERROR);
+    const auto start = std::chrono::steady_clock::now();
+    if (!FFT2D_OpenCL(values, fftW, fftH, false)) {
+        MessageBoxA(window, LastOpenCLError(), "OpenCL", MB_ICONERROR);
         return;
     }
-    const auto finish = std::chrono::high_resolution_clock::now();
-    g_msFwd = std::chrono::duration<double, std::milli>(finish - start).count();
-    InvalidateRect(hwnd, nullptr, TRUE);
+    forwardMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    transformed = true;
+    InvalidateRect(window, nullptr, TRUE);
 }
 
-void DoInverse(HWND hwnd) {
-    if (g_spectrum.empty()) {
-        MessageBoxW(hwnd, L"Сначала выполните прямое БПФ.", L"Информация", MB_ICONINFORMATION);
+// Обратное FFT делаем на копии спектра: исходный спектр остаётся доступен до сброса.
+void InverseFFT(HWND window) {
+    if (!transformed) {
+        MessageBoxW(window, L"Сначала выполните прямое БПФ.", L"Информация", MB_ICONINFORMATION);
         return;
     }
-
-    ComplexVec restored = g_spectrum;
-    const auto start = std::chrono::high_resolution_clock::now();
-    if (!FFT2D_OpenCL(restored, g_padW, g_padH, true)) {
-        MessageBoxA(hwnd, LastOpenCLError(), "OpenCL", MB_ICONERROR);
+    ComplexVec result = values;
+    const auto start = std::chrono::steady_clock::now();
+    if (!FFT2D_OpenCL(result, fftW, fftH, true)) {
+        MessageBoxA(window, LastOpenCLError(), "OpenCL", MB_ICONERROR);
         return;
     }
-    const auto finish = std::chrono::high_resolution_clock::now();
-    g_msInv = std::chrono::duration<double, std::milli>(finish - start).count();
+    inverseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 
-    g_output.W = g_padW;
-    g_output.H = g_padH;
-    g_output.pixels.assign(static_cast<size_t>(g_padW) * static_cast<size_t>(g_padH), 0);
-    for (size_t i = 0; i < restored.size(); ++i) {
-        const double value = std::clamp(restored[i].real() * 255.0, 0.0, 255.0);
-        g_output.pixels[i] = static_cast<uint8_t>(value + 0.5);
+    // Вернуть значения яркости в диапазон байта. Хвост padding тоже сохраняем,
+    // но при показе и сравнении берём только исходный размер.
+    restored.W = fftW;
+    restored.H = fftH;
+    restored.pixels.resize(result.size());
+    for (size_t i = 0; i < result.size(); ++i) {
+        const double gray = std::clamp(result[i].real() * 255.0, 0.0, 255.0);
+        restored.pixels[i] = static_cast<uint8_t>(gray + 0.5);
     }
 
-    double errorSum = 0.0;
-    int maxError = 0;
-    long pixelCount = 0;
-    for (int y = 0; y < g_origH; ++y) {
-        for (int x = 0; x < g_origW; ++x) {
-            const int original = g_input.pixels[static_cast<size_t>(y) * g_origW + x];
-            const int result = g_output.pixels[static_cast<size_t>(y) * g_padW + x];
-            const int error = std::abs(original - result);
+    // Считаем настоящую среднеквадратичную ошибку только для исходных пикселей.
+    double squaredError = 0;
+    maxError = 0;
+    for (int y = 0; y < sourceH; ++y) {
+        for (int x = 0; x < sourceW; ++x) {
+            const int a = original.pixels[static_cast<size_t>(y) * sourceW + x];
+            const int b = restored.pixels[static_cast<size_t>(y) * fftW + x];
+            const int error = std::abs(a - b);
+            squaredError += error * error;
             maxError = std::max(maxError, error);
-            errorSum += error;
-            ++pixelCount;
         }
     }
-
-    if (pixelCount > 0) {
-        g_mse = errorSum / pixelCount;
-        g_psnr = 20.0 * std::log10(255.0 / (std::sqrt(g_mse) + 1e-12));
-    }
-    g_maxErr = maxError;
-    InvalidateRect(hwnd, nullptr, TRUE);
+    const double count = static_cast<double>(sourceW) * sourceH;
+    mse = squaredError / count;
+    psnr = mse == 0 ? 99.0 : 20.0 * std::log10(255.0 / std::sqrt(mse));
+    InvalidateRect(window, nullptr, TRUE);
 }
 
-void DoReset(HWND hwnd) {
-    if (g_origW == 0 || g_origH == 0) {
-        g_spectrum.clear();
-        g_output = Image{};
-    } else {
-        ResetSpectrum();
-        g_output = Image{};
-    }
-    g_psnr = g_mse = -1.0;
-    g_maxErr = -1;
-    InvalidateRect(hwnd, nullptr, TRUE);
-}
-
-void SaveResult(HWND hwnd) {
-    if (g_output.pixels.empty()) {
-        MessageBoxW(hwnd, L"Сначала сделайте обратное БПФ.", L"Информация", MB_ICONINFORMATION);
+// Сохраняет восстановленное изображение, отрезая нулевой padding до исходного размера.
+void SaveImage(HWND window) {
+    if (restored.pixels.empty()) {
+        MessageBoxW(window, L"Сначала выполните обратное БПФ.", L"Информация", MB_ICONINFORMATION);
         return;
     }
+    OPENFILENAMEW dialog{};
+    WCHAR path[MAX_PATH] = L"result.png";
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = window;
+    dialog.lpstrFilter = L"PNG image\0*.png\0";
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = MAX_PATH;
+    dialog.lpstrDefExt = L"png";
+    dialog.Flags = OFN_OVERWRITEPROMPT;
+    if (!GetSaveFileNameW(&dialog)) return;
 
-    OPENFILENAMEW ofn{};
-    WCHAR file[MAX_PATH] = L"";
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"PNG Files\0*.png\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"png";
-    ofn.Flags = OFN_OVERWRITEPROMPT;
-    if (!GetSaveFileNameW(&ofn)) return;
+    // stb принимает UTF-8. Создаём компактный буфер без padding для записи PNG.
+    std::vector<uint8_t> cropped(static_cast<size_t>(sourceW) * sourceH);
+    for (int y = 0; y < sourceH; ++y)
+        for (int x = 0; x < sourceW; ++x)
+            cropped[static_cast<size_t>(y) * sourceW + x] = restored.pixels[static_cast<size_t>(y) * fftW + x];
 
     char utf8[MAX_PATH * 3]{};
-    WideCharToMultiByte(CP_UTF8, 0, file, -1, utf8, sizeof(utf8), nullptr, nullptr);
-    if (!stbi_write_png(utf8, g_output.W, g_output.H, 1, g_output.pixels.data(), g_output.W)) {
-        MessageBoxW(hwnd, L"Не удалось сохранить PNG.", L"Ошибка", MB_ICONERROR);
-    }
+    WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    if (!stbi_write_png(utf8, sourceW, sourceH, 1, cropped.data(), sourceW))
+        MessageBoxW(window, L"Не удалось сохранить PNG.", L"Ошибка", MB_ICONERROR);
 }
 
-void DrawAll(HWND hwnd, HDC hdc) {
+// Отображает две grayscale-панели и краткие параметры обработки.
+void Paint(HWND window, HDC dc) {
     RECT client{};
-    GetClientRect(hwnd, &client);
-    const int width = client.right;
-    const int height = client.bottom;
-    const int paneWidth = width / 2;
-    const int infoHeight = 70;
+    GetClientRect(window, &client);
+    const int width = client.right, height = client.bottom;
+    const int pane = width / 2, infoHeight = 58;
+    SetBkMode(dc, TRANSPARENT);
+    RECT left{0, 0, pane, 22}, right{pane, 0, width, 22};
+    DrawTextW(dc, L"Исходное", -1, &left, DT_CENTER);
+    DrawTextW(dc, L"Восстановленное", -1, &right, DT_CENTER);
 
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(0, 0, 0));
-
-    RECT leftTitle{0, 0, paneWidth, 20};
-    DrawTextW(hdc, L"Исходное", -1, &leftTitle, DT_CENTER);
-    RECT rightTitle{paneWidth, 0, width, 20};
-    DrawTextW(hdc, L"Восстановленное", -1, &rightTitle, DT_CENTER);
-
-    if (g_input.W > 0) {
-        DrawImageInRect(hdc, g_input, 0, 20, paneWidth, height - infoHeight - 20);
-    }
-    if (g_output.W > 0) {
+    if (!original.pixels.empty()) DrawImageInRect(dc, original, 0, 22, pane, height - infoHeight - 22);
+    if (!restored.pixels.empty()) {
         Image crop{};
-        crop.W = g_origW;
-        crop.H = g_origH;
-        crop.pixels.resize(static_cast<size_t>(g_origW) * static_cast<size_t>(g_origH));
-        for (int y = 0; y < g_origH; ++y) {
-            for (int x = 0; x < g_origW; ++x) {
-                crop.pixels[static_cast<size_t>(y) * g_origW + x] =
-                    g_output.pixels[static_cast<size_t>(y) * g_padW + x];
-            }
-        }
-        DrawImageInRect(hdc, crop, paneWidth, 20, paneWidth, height - infoHeight - 20);
+        crop.W = sourceW;
+        crop.H = sourceH;
+        crop.pixels.resize(static_cast<size_t>(sourceW) * sourceH);
+        for (int y = 0; y < sourceH; ++y)
+            for (int x = 0; x < sourceW; ++x)
+                crop.pixels[static_cast<size_t>(y) * sourceW + x] = restored.pixels[static_cast<size_t>(y) * fftW + x];
+        DrawImageInRect(dc, crop, pane, 22, pane, height - infoHeight - 22);
     }
 
-    MoveToEx(hdc, paneWidth, 20, nullptr);
-    LineTo(hdc, paneWidth, height - infoHeight);
-
-    WCHAR text[512]{};
-    swprintf_s(text, L"Размер: %dx%d (padding: %dx%d) | Прямое: %.2f мс | Обратное: %.2f мс",
-        g_origW, g_origH, g_padW, g_padH, g_msFwd, g_msInv);
-    RECT infoRect{10, height - infoHeight + 6, width - 10, height - 20};
-    DrawTextW(hdc, text, -1, &infoRect, DT_LEFT);
-
-    if (g_psnr >= 0.0) {
-        swprintf_s(text, L"PSNR: %.2f дБ | MSE: %.4f | макс. ошибка: %d", g_psnr, g_mse, g_maxErr);
-        infoRect.top += 22;
-        infoRect.bottom += 22;
-        DrawTextW(hdc, text, -1, &infoRect, DT_LEFT);
-
-        SetTextColor(hdc, g_psnr > 40.0 ? RGB(0, 140, 0) : RGB(200, 0, 0));
-        infoRect.top += 22;
-        infoRect.bottom += 22;
-        DrawTextW(hdc, g_psnr > 40.0
-            ? L"✓ БПФ работает корректно (PSNR > 40 дБ)"
-            : L"✗ Проверьте алгоритм (PSNR < 40 дБ)", -1, &infoRect, DT_LEFT);
+    MoveToEx(dc, pane, 22, nullptr);
+    LineTo(dc, pane, height - infoHeight);
+    WCHAR text[256]{};
+    swprintf_s(text, L"Размер: %dx%d (FFT %dx%d) | Прямое: %.1f мс | Обратное: %.1f мс",
+        sourceW, sourceH, fftW, fftH, forwardMs, inverseMs);
+    RECT info{8, height - infoHeight + 4, width - 8, height - 30};
+    DrawTextW(dc, text, -1, &info, DT_LEFT);
+    if (psnr >= 0) {
+        swprintf_s(text, L"MSE: %.5f | PSNR: %.2f дБ | максимальная ошибка: %d", mse, psnr, maxError);
+        info.top += 24;
+        DrawTextW(dc, text, -1, &info, DT_LEFT);
     }
 }
 
-ATOM MyRegisterClass(HINSTANCE instance) {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = instance;
-    wc.hIcon = LoadIcon(instance, MAKEINTRESOURCE(IDI_WINOPENCL));
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    wc.lpszClassName = g_windowClass;
-    wc.hIconSm = LoadIcon(instance, MAKEINTRESOURCE(IDI_SMALL));
-    return RegisterClassExW(&wc);
-}
-
-BOOL InitInstance(HINSTANCE instance, int cmdShow) {
-    g_hInst = instance;
-    HWND hwnd = CreateWindowW(g_windowClass, L"FFT OpenCL — image", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, 0, 1000, 700, nullptr, nullptr, instance, nullptr);
-    if (!hwnd) return FALSE;
-
-    HMENU menu = CreateMenu();
-    HMENU fileMenu = CreatePopupMenu();
-    HMENU processMenu = CreatePopupMenu();
-    HMENU helpMenu = CreatePopupMenu();
-
-    AppendMenuW(fileMenu, MF_STRING, IDM_OPEN, L"&Открыть PNG…\tCtrl+O");
-    AppendMenuW(fileMenu, MF_STRING, IDM_SAVE, L"&Сохранить результат…\tCtrl+S");
-    AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(fileMenu, MF_STRING, IDM_EXIT, L"В&ыход");
-    AppendMenuW(processMenu, MF_STRING, IDM_FFT_FWD, L"&Прямое БПФ\tF5");
-    AppendMenuW(processMenu, MF_STRING, IDM_FFT_INV, L"&Обратное БПФ\tF7");
-    AppendMenuW(processMenu, MF_STRING, IDM_RESET, L"&Сброс");
-    AppendMenuW(helpMenu, MF_STRING, IDM_ABOUT, L"&О программе");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu), L"&Файл");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(processMenu), L"&Обработка");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu), L"&Справка");
-    SetMenu(hwnd, menu);
-
-    ShowWindow(hwnd, cmdShow);
-    UpdateWindow(hwnd);
-    return TRUE;
-}
-
-LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    switch (message) {
-    case WM_COMMAND:
+// Окно Win32 получает команды меню и системные сообщения.
+LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_COMMAND) {
         switch (LOWORD(wParam)) {
-        case IDM_OPEN: OpenImage(hwnd); break;
-        case IDM_SAVE: SaveResult(hwnd); break;
-        case IDM_FFT_FWD: DoForward(hwnd); break;
-        case IDM_FFT_INV: DoInverse(hwnd); break;
-        case IDM_RESET: DoReset(hwnd); break;
-        case IDM_ABOUT: DialogBox(g_hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, About); break;
-        case IDM_EXIT: DestroyWindow(hwnd); break;
-        default: return DefWindowProc(hwnd, message, wParam, lParam);
+        case Open: OpenImage(window); break;
+        case Save: SaveImage(window); break;
+        case Forward: ForwardFFT(window); break;
+        case Inverse: InverseFFT(window); break;
+        case Reset: ResetData(); InvalidateRect(window, nullptr, TRUE); break;
+        case Exit: DestroyWindow(window); break;
         }
-        return 0;
-
-    case WM_KEYDOWN:
-        if (GetKeyState(VK_CONTROL) & 0x8000) {
-            if (wParam == 'O') OpenImage(hwnd);
-            else if (wParam == 'S') SaveResult(hwnd);
-        } else if (wParam == VK_F5) {
-            DoForward(hwnd);
-        } else if (wParam == VK_F7) {
-            DoInverse(hwnd);
-        }
-        return 0;
-
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hwnd, &ps);
-        DrawAll(hwnd, hdc);
-        EndPaint(hwnd, &ps);
         return 0;
     }
-
-    case WM_DESTROY:
+    if (message == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        Paint(window, BeginPaint(window, &ps));
+        EndPaint(window, &ps);
+        return 0;
+    }
+    if (message == WM_DESTROY) {
         PostQuitMessage(0);
         return 0;
-
-    default:
-        return DefWindowProc(hwnd, message, wParam, lParam);
     }
+    return DefWindowProc(window, message, wParam, lParam);
 }
 
-INT_PTR CALLBACK About(HWND dlg, UINT message, WPARAM wParam, LPARAM lParam) {
-    UNREFERENCED_PARAMETER(lParam);
-    if (message == WM_INITDIALOG) return TRUE;
-    if (message == WM_COMMAND && (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL)) {
-        EndDialog(dlg, LOWORD(wParam));
-        return TRUE;
-    }
-    return FALSE;
+HMENU MakeMenu() {
+    HMENU bar = CreateMenu();
+    HMENU file = CreatePopupMenu();
+    HMENU fft = CreatePopupMenu();
+    AppendMenuW(file, MF_STRING, Open, L"Открыть PNG…\tCtrl+O");
+    AppendMenuW(file, MF_STRING, Save, L"Сохранить результат…\tCtrl+S");
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, Exit, L"Выход");
+    AppendMenuW(fft, MF_STRING, Forward, L"Прямое БПФ\tF5");
+    AppendMenuW(fft, MF_STRING, Inverse, L"Обратное БПФ\tF7");
+    AppendMenuW(fft, MF_STRING, Reset, L"Сброс");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"Файл");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(fft), L"Обработка");
+    return bar;
 }
 }
 
-int APIENTRY wWinMain(_In_ HINSTANCE instance,
-    _In_opt_ HINSTANCE,
-    _In_ LPWSTR,
-    _In_ int cmdShow) {
-    LoadStringW(instance, IDS_APP_TITLE, g_title, kMaxLoadString);
-    LoadStringW(instance, IDC_WINOPENCL, g_windowClass, kMaxLoadString);
-    MyRegisterClass(instance);
-    if (!InitInstance(instance, cmdShow)) return FALSE;
+int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kWindowClass;
+    if (!RegisterClassExW(&wc)) return 1;
 
-    HACCEL accel = LoadAccelerators(instance, MAKEINTRESOURCE(IDC_WINOPENCL));
-    MSG msg{};
-    while (GetMessage(&msg, nullptr, 0, 0)) {
-        if (!TranslateAccelerator(msg.hwnd, accel, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessage(&msg);
+    HWND window = CreateWindowW(kWindowClass, L"FFT OpenCL — image", WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700, nullptr, MakeMenu(), instance, nullptr);
+    if (!window) return 1;
+    ShowWindow(window, show);
+
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == WM_KEYDOWN) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl && message.wParam == 'O') SendMessageW(window, WM_COMMAND, Open, 0);
+            else if (ctrl && message.wParam == 'S') SendMessageW(window, WM_COMMAND, Save, 0);
+            else if (message.wParam == VK_F5) SendMessageW(window, WM_COMMAND, Forward, 0);
+            else if (message.wParam == VK_F7) SendMessageW(window, WM_COMMAND, Inverse, 0);
+            else { TranslateMessage(&message); DispatchMessageW(&message); }
+        } else {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
     }
-    return static_cast<int>(msg.wParam);
+    return static_cast<int>(message.wParam);
 }
