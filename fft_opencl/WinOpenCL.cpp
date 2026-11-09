@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <vector>
 
 #include "image.h"
 #include "fft_cl.h"
@@ -12,20 +13,18 @@
 #include "third_party/stb_image_write.h"
 
 namespace {
-// Идентификаторы команд меню. Ресурсный файл для меню больше не нужен.
 enum Command { Open = 1, Save, Forward, Inverse, Reset, Exit };
 constexpr wchar_t kWindowClass[] = L"SimpleFFTWindow";
 
 Image original, restored;
-ComplexVec values;              // Исходные пиксели, затем спектр после прямого FFT.
-int sourceW = 0, sourceH = 0;    // Настоящий размер изображения.
-int fftW = 0, fftH = 0;          // Размер после дополнения до степени двойки.
-bool transformed = false;        // Защита от случайного повторного прямого FFT.
+ComplexVec values;
+int sourceW = 0, sourceH = 0;
+int fftW = 0, fftH = 0;
+bool transformed = false;
 double forwardMs = 0, inverseMs = 0;
 double mse = -1, psnr = -1;
 int maxError = -1;
 
-// Заполняет FFT-буфер яркостью [0,1], а добавленную область — нулями.
 void ResetData() {
     values.assign(static_cast<size_t>(fftW) * fftH, Complex{});
     for (int y = 0; y < sourceH; ++y)
@@ -38,7 +37,6 @@ void ResetData() {
     maxError = -1;
 }
 
-// Показывает стандартный диалог Windows и загружает изображение как grayscale.
 void OpenImage(HWND window) {
     OPENFILENAMEW dialog{};
     WCHAR path[MAX_PATH]{};
@@ -70,7 +68,6 @@ void OpenImage(HWND window) {
     InvalidateRect(window, nullptr, TRUE);
 }
 
-// Прямое преобразование заменяет исходный массив его комплексным спектром.
 void ForwardFFT(HWND window) {
     if (values.empty() || transformed) {
         MessageBoxW(window, transformed ? L"Уже преобразовано. Сначала выберите «Сброс»." : L"Сначала откройте изображение.",
@@ -87,7 +84,6 @@ void ForwardFFT(HWND window) {
     InvalidateRect(window, nullptr, TRUE);
 }
 
-// Обратное FFT делаем на копии спектра: исходный спектр остаётся доступен до сброса.
 void InverseFFT(HWND window) {
     if (!transformed) {
         MessageBoxW(window, L"Сначала выполните прямое БПФ.", L"Информация", MB_ICONINFORMATION);
@@ -101,8 +97,6 @@ void InverseFFT(HWND window) {
     }
     inverseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 
-    // Вернуть значения яркости в диапазон байта. Хвост padding тоже сохраняем,
-    // но при показе и сравнении берём только исходный размер.
     restored.W = fftW;
     restored.H = fftH;
     restored.pixels.resize(result.size());
@@ -111,7 +105,7 @@ void InverseFFT(HWND window) {
         restored.pixels[i] = static_cast<uint8_t>(gray + 0.5);
     }
 
-    // Считаем настоящую среднеквадратичную ошибку только для исходных пикселей.
+    // MSE — средняя квадратичная ошибка по исходным пикселям (padding не учитывается).
     double squaredError = 0;
     maxError = 0;
     for (int y = 0; y < sourceH; ++y) {
@@ -119,17 +113,18 @@ void InverseFFT(HWND window) {
             const int a = original.pixels[static_cast<size_t>(y) * sourceW + x];
             const int b = restored.pixels[static_cast<size_t>(y) * fftW + x];
             const int error = std::abs(a - b);
-            squaredError += error * error;
+            squaredError += static_cast<double>(error) * error;
             maxError = std::max(maxError, error);
         }
     }
     const double count = static_cast<double>(sourceW) * sourceH;
     mse = squaredError / count;
+    // Для полного совпадения PSNR математически равен бесконечности;
+    // в интерфейсе показываем 99 дБ как удобное конечное значение.
     psnr = mse == 0 ? 99.0 : 20.0 * std::log10(255.0 / std::sqrt(mse));
     InvalidateRect(window, nullptr, TRUE);
 }
 
-// Сохраняет восстановленное изображение, отрезая нулевой padding до исходного размера.
 void SaveImage(HWND window) {
     if (restored.pixels.empty()) {
         MessageBoxW(window, L"Сначала выполните обратное БПФ.", L"Информация", MB_ICONINFORMATION);
@@ -146,7 +141,6 @@ void SaveImage(HWND window) {
     dialog.Flags = OFN_OVERWRITEPROMPT;
     if (!GetSaveFileNameW(&dialog)) return;
 
-    // stb принимает UTF-8. Создаём компактный буфер без padding для записи PNG.
     std::vector<uint8_t> cropped(static_cast<size_t>(sourceW) * sourceH);
     for (int y = 0; y < sourceH; ++y)
         for (int x = 0; x < sourceW; ++x)
@@ -158,18 +152,33 @@ void SaveImage(HWND window) {
         MessageBoxW(window, L"Не удалось сохранить PNG.", L"Ошибка", MB_ICONERROR);
 }
 
-// Отображает две grayscale-панели и краткие параметры обработки.
 void Paint(HWND window, HDC dc) {
     RECT client{};
     GetClientRect(window, &client);
-    const int width = client.right, height = client.bottom;
-    const int pane = width / 2, infoHeight = 58;
-    SetBkMode(dc, TRANSPARENT);
-    RECT left{0, 0, pane, 22}, right{pane, 0, width, 22};
-    DrawTextW(dc, L"Исходное", -1, &left, DT_CENTER);
-    DrawTextW(dc, L"Восстановленное", -1, &right, DT_CENTER);
+    const int width = client.right;
+    const int height = client.bottom;
+    const int pane = width / 2;
+    const int titleHeight = 28;
+    const int infoHeight = 82; // Три отдельные строки: размеры/время, метрики, оценка.
+    const int imageHeight = std::max(0, height - titleHeight - infoHeight);
+    const int infoTop = height - infoHeight;
 
-    if (!original.pixels.empty()) DrawImageInRect(dc, original, 0, 22, pane, height - infoHeight - 22);
+    // Фон обеих панелей одинаковый даже до загрузки изображения.
+    HBRUSH background = CreateSolidBrush(RGB(240, 240, 240));
+    RECT leftPanel{0, titleHeight, pane, titleHeight + imageHeight};
+    RECT rightPanel{pane, titleHeight, width, titleHeight + imageHeight};
+    FillRect(dc, &leftPanel, background);
+    FillRect(dc, &rightPanel, background);
+    DeleteObject(background);
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(0, 0, 0));
+    RECT leftTitle{0, 0, pane, titleHeight};
+    RECT rightTitle{pane, 0, width, titleHeight};
+    DrawTextW(dc, L"Исходное", -1, &leftTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, L"Восстановленное", -1, &rightTitle, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    if (!original.pixels.empty()) DrawImageInRect(dc, original, 0, titleHeight, pane, imageHeight);
     if (!restored.pixels.empty()) {
         Image crop{};
         crop.W = sourceW;
@@ -178,24 +187,42 @@ void Paint(HWND window, HDC dc) {
         for (int y = 0; y < sourceH; ++y)
             for (int x = 0; x < sourceW; ++x)
                 crop.pixels[static_cast<size_t>(y) * sourceW + x] = restored.pixels[static_cast<size_t>(y) * fftW + x];
-        DrawImageInRect(dc, crop, pane, 22, pane, height - infoHeight - 22);
+        DrawImageInRect(dc, crop, pane, titleHeight, pane, imageHeight);
     }
 
-    MoveToEx(dc, pane, 22, nullptr);
-    LineTo(dc, pane, height - infoHeight);
+    HPEN divider = CreatePen(PS_SOLID, 1, RGB(170, 170, 170));
+    HPEN oldPen = static_cast<HPEN>(SelectObject(dc, divider));
+    MoveToEx(dc, pane, 0, nullptr);
+    LineTo(dc, pane, infoTop);
+    MoveToEx(dc, 0, infoTop, nullptr);
+    LineTo(dc, width, infoTop);
+    SelectObject(dc, oldPen);
+    DeleteObject(divider);
+
     WCHAR text[256]{};
+    RECT line{10, infoTop + 4, width - 10, infoTop + 25};
     swprintf_s(text, L"Размер: %dx%d (FFT %dx%d) | Прямое: %.1f мс | Обратное: %.1f мс",
         sourceW, sourceH, fftW, fftH, forwardMs, inverseMs);
-    RECT info{8, height - infoHeight + 4, width - 8, height - 30};
-    DrawTextW(dc, text, -1, &info, DT_LEFT);
+    DrawTextW(dc, text, -1, &line, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
     if (psnr >= 0) {
-        swprintf_s(text, L"MSE: %.5f | PSNR: %.2f дБ | максимальная ошибка: %d", mse, psnr, maxError);
-        info.top += 24;
-        DrawTextW(dc, text, -1, &info, DT_LEFT);
+        line.top += 24;
+        line.bottom += 24;
+        swprintf_s(text, L"MSE: %.5f | PSNR: %.2f дБ | Максимальная ошибка: %d / 255", mse, psnr, maxError);
+        SetTextColor(dc, RGB(0, 0, 0));
+        DrawTextW(dc, text, -1, &line, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        line.top += 24;
+        line.bottom += 24;
+        const bool successful = psnr >= 40.0;
+        SetTextColor(dc, successful ? RGB(0, 125, 0) : RGB(190, 0, 0));
+        DrawTextW(dc, successful
+            ? L"✓ Преобразование успешно: качество восстановления высокое (PSNR ≥ 40 дБ)"
+            : L"✗ Преобразование неточное: проверьте FFT (PSNR < 40 дБ)",
+            -1, &line, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 }
 
-// Окно Win32 получает команды меню и системные сообщения.
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_COMMAND) {
         switch (LOWORD(wParam)) {
@@ -210,7 +237,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     if (message == WM_PAINT) {
         PAINTSTRUCT ps{};
-        Paint(window, BeginPaint(window, &ps));
+        HDC dc = BeginPaint(window, &ps);
+        Paint(window, dc);
         EndPaint(window, &ps);
         return 0;
     }
