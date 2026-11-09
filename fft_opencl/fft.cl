@@ -1,44 +1,64 @@
+// Одномерное radix-2 FFT для одной последовательности длиной N.
+// Одну work-group ядра вызывающая сторона выделяет на каждую строку/колонку.
 __kernel void fft1D(
-    __global float2* data,
-    const int N,
-    const int logn,
-    const float sign
+    __global float2* data, // Общий буфер изображения: комплексные числа (real, imag).
+    const int N,           // Длина одной преобразуемой последовательности; степень двойки.
+    const int logn,        // log2(N), нужен для перестановки элементов в обратном битовом порядке.
+    const float sign       // -1 для прямого FFT, +1 для обратного FFT.
 ) {
-    __local float2 s[1024];
-    int tid = get_local_id(0);
-    int blk = get_group_id(0);
+    // Все элементы текущей последовательности размещаются в локальной памяти группы.
+    // Host-код ограничивает N значением 1024, соответствующим размеру этого массива.
+    __local float2 values[1024];
 
-    // ---- 1) bit-reversal на входе ----
-    int rev = 0;
-    for (int i = 0; i < logn; ++i)
-        if (tid & (1 << i)) rev |= 1 << (logn - 1 - i);
-    s[tid] = data[blk * N + rev];
-    barrier(CLK_LOCAL_MEM_FENCE);
+    // tid — номер элемента внутри одной последовательности.
+    // blk — номер строки (или столбца) среди параллельно запущенных последовательностей.
+    const int tid = get_local_id(0);
+    const int blk = get_group_id(0);
 
-    // ---- 2) butterfly: пары (tid, tid+hl) на каждом шаге ----
-    for (int len = 2; len <= N; len <<= 1) {
-        int hl = len >> 1;
-        int jj = tid & (hl - 1);          // в каком "элементе" блока
-        int i0 = tid - jj;                // левый край блока
-        int i1 = i0 + hl;                 // правая половинка того же блока
-        // Если tid в правой половинке — "хвост" = i1 - (tid - i1) ...
-        // Проще: у нас каждая нить делает ровно ОДИН butterfly:
-        //   левые нити (tid % len < hl)   — пишут в i0 и i1  (a,b)
-        //   правые нити не работают — РАСПАРАЛЛЕЛИВАЕМ
-        if (tid % len < hl) {
-            float ang = sign * 2.0f * 3.14159265358979323846f
-                * (float)jj / (float)len;
-            float2 w = (float2)(cos(ang), sin(ang));
-            float2 a = s[tid];
-            float2 b = s[tid + hl];
-            float2 t = (float2)(w.x * b.x - w.y * b.y,
-                w.x * b.y + w.y * b.x);
-            s[tid] = (float2)(a.x + t.x, a.y + t.y);
-            s[tid + hl] = (float2)(a.x - t.x, a.y - t.y);
+    // FFT radix-2 с бабочками Даниэльсона—Ланцоша сначала требует переставить вход
+    // в bit-reversed порядке. Например, для 3 бит: 001 превращается в 100.
+    int reversed = 0;
+    for (int bit = 0; bit < logn; ++bit) {
+        if (tid & (1 << bit)) {
+            reversed |= 1 << (logn - 1 - bit);
         }
+    }
+
+    // Исходная последовательность для группы начинается по адресу blk*N.
+    values[tid] = data[blk * N + reversed];
+    barrier(CLK_LOCAL_MEM_FENCE); // Все элементы должны быть загружены до начала бабочек.
+
+    // На каждом этапе длина объединяемых блоков удваивается: 2, 4, 8, ..., N.
+    // Внутри каждого блока вычисляются пары a ± w*b; w — комплексный поворотный множитель.
+    for (int len = 2; len <= N; len <<= 1) {
+        const int half = len >> 1;
+        const int offset = tid & (half - 1); // Позиция внутри половины блока, также индекс twiddle.
+
+        // Только элемент из левой половины выполняет бабочку для пары (tid, tid+half).
+        // Так у каждой пары ровно один владелец, без конфликтующих записей между потоками.
+        if (tid % len < half) {
+            const float angle = sign * 2.0f * 3.14159265358979323846f
+                * (float)offset / (float)len;
+            const float2 twiddle = (float2)(cos(angle), sin(angle));
+            const float2 a = values[tid];
+            const float2 b = values[tid + half];
+
+            // Умножение комплексных чисел twiddle*b.
+            const float2 rotated = (float2)(
+                twiddle.x * b.x - twiddle.y * b.y,
+                twiddle.x * b.y + twiddle.y * b.x
+            );
+
+            values[tid] = (float2)(a.x + rotated.x, a.y + rotated.y);
+            values[tid + half] = (float2)(a.x - rotated.x, a.y - rotated.y);
+        }
+
+        // Нельзя переходить к следующему размеру бабочки, пока предыдущий этап
+        // не закончили все потоки группы: следующий этап читает результаты соседей.
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    // ---- 3) результат уже в естественном порядке ----
-    data[blk * N + tid] = s[tid];
+    // Записать преобразованную последовательность обратно на её прежнее место.
+    // Обратная нормировка делается на host-стороне после обоих измерений 2D FFT.
+    data[blk * N + tid] = values[tid];
 }

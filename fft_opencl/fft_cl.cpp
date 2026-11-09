@@ -3,14 +3,15 @@
 #include "fft_cl.h"
 
 #include <CL/cl.h>
-#include <algorithm>
 #include <string>
 #include <vector>
 #include <windows.h>
 
 namespace {
+// Сюда записывается последняя ошибка для показа в окне приложения.
 std::string g_lastError;
 
+// Читает текстовый файл через Win32 API, чтобы корректно работать с Unicode-путями Windows.
 std::string ReadKernelFile(const std::wstring& path) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -31,12 +32,13 @@ std::string ReadKernelFile(const std::wstring& path) {
     return source;
 }
 
+// Ищет fft.cl сначала возле exe, затем в текущей папке и нескольких папках выше.
 std::string LoadKernelSource() {
     WCHAR exePath[MAX_PATH] = {};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return {};
 
     WCHAR* slash = wcsrchr(exePath, L'\\');
-    if (slash) *(slash + 1) = 0;
+    if (slash) *(slash + 1) = 0; // Оставить путь к каталогу, убрать имя exe.
 
     const std::wstring candidates[] = {
         std::wstring(exePath) + L"fft.cl",
@@ -52,6 +54,7 @@ std::string LoadKernelSource() {
     return {};
 }
 
+// Выбирает первое устройство, найденное на доступных OpenCL-платформах.
 bool SelectDevice(cl_platform_id& platform, cl_device_id& device) {
     cl_uint platformCount = 0;
     if (clGetPlatformIDs(0, nullptr, &platformCount) != CL_SUCCESS || platformCount == 0) {
@@ -80,12 +83,15 @@ bool SelectDevice(cl_platform_id& platform, cl_device_id& device) {
     return false;
 }
 
+// Выполняет одну серию 1D FFT. Одна work-group обрабатывает одну строку массива.
+// batchCount задаёт, сколько таких независимых строк (или столбцов после транспонирования) обработать.
 bool Run1DFFT(cl_command_queue queue, cl_kernel kernel, cl_mem buffer,
     int length, int batchCount, int log2Length, float sign) {
     cl_int n = length;
     cl_int logN = log2Length;
     cl_float fftSign = sign;
 
+    // Аргументы должны совпадать по порядку с параметрами ядра fft1D в fft.cl.
     cl_int err = clSetKernelArg(kernel, 0, sizeof(buffer), &buffer);
     if (err == CL_SUCCESS) err = clSetKernelArg(kernel, 1, sizeof(n), &n);
     if (err == CL_SUCCESS) err = clSetKernelArg(kernel, 2, sizeof(logN), &logN);
@@ -95,7 +101,8 @@ bool Run1DFFT(cl_command_queue queue, cl_kernel kernel, cl_mem buffer,
         return false;
     }
 
-    // One work-group computes one 1D row/column. Enqueue all rows/columns.
+    // В ядре локальный массив содержит всю 1D последовательность; поэтому размер work-group = length.
+    // Глобальный диапазон состоит из batchCount групп: всего length * batchCount рабочих элементов.
     const size_t local = static_cast<size_t>(length);
     const size_t global = local * static_cast<size_t>(batchCount);
     err = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr);
@@ -103,7 +110,7 @@ bool Run1DFFT(cl_command_queue queue, cl_kernel kernel, cl_mem buffer,
         g_lastError = "clEnqueueNDRangeKernel failed (" + std::to_string(err) + ")";
         return false;
     }
-    err = clFinish(queue);
+    err = clFinish(queue); // Дождаться завершения вычислений, прежде чем читать или менять буфер.
     if (err != CL_SUCCESS) {
         g_lastError = "clFinish failed (" + std::to_string(err) + ")";
         return false;
@@ -111,6 +118,7 @@ bool Run1DFFT(cl_command_queue queue, cl_kernel kernel, cl_mem buffer,
     return true;
 }
 
+// Для FFT radix-2 длина равна 2^log2Length. Значение передаётся ядру для реверса битов.
 int Log2Pow2(int value) {
     int result = 0;
     while ((1 << result) < value) ++result;
@@ -118,19 +126,30 @@ int Log2Pow2(int value) {
 }
 }
 
+// Округляет положительное число вверх до ближайшей степени двойки.
+// Это нужно, поскольку реализованный алгоритм FFT radix-2 работает с такими размерами.
 int NextPow2(int value) {
     int result = 1;
     while (result < value) result <<= 1;
     return result;
 }
 
+// Возвращает текст последней ошибки; строка хранится внутри этого модуля.
 const char* LastOpenCLError() {
     return g_lastError.c_str();
 }
 
+// Двумерная FFT раскладывается на две серии одномерных преобразований:
+// 1) преобразовать все строки;
+// 2) транспонировать матрицу, чтобы её столбцы стали строками;
+// 3) преобразовать эти строки;
+// 4) транспонирование результата при чтении возвращает исходную раскладку.
+// Для обратного преобразования дополнительно делим результат на width * height.
 bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
     g_lastError.clear();
 
+    // Ядро имеет локальный буфер на 1024 элемента и алгоритм radix-2;
+    // также проверяем размер входного вектора, чтобы избежать обращения за его пределы.
     if (width <= 0 || height <= 0 || width > 1024 || height > 1024 ||
         (width & (width - 1)) != 0 || (height & (height - 1)) != 0 ||
         data.size() != static_cast<size_t>(width) * static_cast<size_t>(height)) {
@@ -142,6 +161,7 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
     cl_device_id device = nullptr;
     if (!SelectDevice(platform, device)) return false;
 
+    // OpenCL context содержит выбранное устройство; queue ставит на него команды в порядке вызова.
     cl_int err = CL_SUCCESS;
     cl_context context = clCreateContext(nullptr, 1, &device, nullptr, nullptr, &err);
     if (!context || err != CL_SUCCESS) {
@@ -156,6 +176,7 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
         return false;
     }
 
+    // OpenCL-код компилируется драйвером во время запуска приложения.
     const std::string source = LoadKernelSource();
     if (source.empty()) {
         g_lastError = "Не удалось найти fft.cl рядом с exe или в рабочей папке.";
@@ -196,6 +217,8 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
         return false;
     }
 
+    // OpenCL использует float2, поэтому копируем std::complex<double> в буфер float2.
+    // Эта конверсия задаёт точность вычислений на GPU (32-битные float).
     const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
     std::vector<cl_float2> host(total);
     for (size_t i = 0; i < total; ++i) {
@@ -214,7 +237,10 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
         return false;
     }
 
+    // По соглашению FFT: forward имеет exp(-i*angle), inverse — exp(+i*angle).
     const float sign = inverse ? 1.0f : -1.0f;
+
+    // Каждая группа обрабатывает одну строку. Вызов обязан покрывать все height строк.
     bool ok = Run1DFFT(queue, kernel, buffer, width, height, Log2Pow2(width), sign);
     if (ok) {
         err = clEnqueueReadBuffer(queue, buffer, CL_TRUE, 0, total * sizeof(cl_float2), host.data(), 0, nullptr, nullptr);
@@ -224,6 +250,8 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
         }
     }
 
+    // Транспонирование меняет линейный индекс y*width+x на x*height+y.
+    // Теперь прежние столбцы лежат подряд и их можно обработать тем же ядром.
     std::vector<cl_float2> transposed(total);
     if (ok) {
         for (int y = 0; y < height; ++y) {
@@ -238,6 +266,7 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
         }
     }
 
+    // После транспонирования имеется width последовательностей длины height.
     if (ok) ok = Run1DFFT(queue, kernel, buffer, height, width, Log2Pow2(height), sign);
     if (ok) {
         err = clEnqueueReadBuffer(queue, buffer, CL_TRUE, 0, total * sizeof(cl_float2), transposed.data(), 0, nullptr, nullptr);
@@ -248,6 +277,7 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
     }
 
     if (ok) {
+        // Нормировка выполняется только один раз после двух измерений обратного FFT.
         const float norm = inverse ? 1.0f / static_cast<float>(total) : 1.0f;
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
@@ -257,6 +287,7 @@ bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
         }
     }
 
+    // OpenCL handles освобождаются в обратном порядке создания при успехе и ошибке вычислений.
     clReleaseMemObject(buffer);
     clReleaseKernel(kernel);
     clReleaseProgram(program);
