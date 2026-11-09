@@ -1,3 +1,4 @@
+#define NOMINMAX
 #include "image.h"
 
 #include <algorithm>
