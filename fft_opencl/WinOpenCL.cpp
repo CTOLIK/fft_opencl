@@ -1,12 +1,16 @@
+#define NOMINMAX
 #include <windows.h>
 #include <commdlg.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <string>
+#include <cstdlib>
 
 #include "image.h"
 #include "fft_cl.h"
 #include "Resource.h"
+#include "third_party/stb_image.h"
+#include "third_party/stb_image_write.h"
 
 namespace {
 constexpr int kMaxLoadString = 100;
@@ -37,13 +41,14 @@ void ResetSpectrum() {
     g_spectrum.assign(static_cast<size_t>(g_padW) * static_cast<size_t>(g_padH), Complex(0.0, 0.0));
     for (int y = 0; y < g_origH; ++y) {
         for (int x = 0; x < g_origW; ++x) {
-            g_spectrum[static_cast<size_t>(y) * g_padW + x] = Complex(g_input.pixels[static_cast<size_t>(y) * g_origW + x] / 255.0, 0.0);
+            g_spectrum[static_cast<size_t>(y) * g_padW + x] =
+                Complex(g_input.pixels[static_cast<size_t>(y) * g_origW + x] / 255.0, 0.0);
         }
     }
 }
 
 void OpenImage(HWND hwnd) {
-    OPENFILENAMEW ofn = {}; 
+    OPENFILENAMEW ofn{};
     WCHAR file[MAX_PATH] = L"";
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -53,7 +58,7 @@ void OpenImage(HWND hwnd) {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (!GetOpenFileNameW(&ofn)) return;
 
-    char utf8[MAX_PATH * 3] = {};
+    char utf8[MAX_PATH * 3]{};
     WideCharToMultiByte(CP_UTF8, 0, file, -1, utf8, sizeof(utf8), nullptr, nullptr);
 
     int w = 0, h = 0, channels = 0;
@@ -68,15 +73,13 @@ void OpenImage(HWND hwnd) {
     g_padW = NextPow2(w);
     g_padH = NextPow2(h);
     g_input.LoadFromGrayscale(pixels, w, h);
+    stbi_image_free(pixels);
+
     ResetSpectrum();
     g_output = Image{};
-    g_msFwd = 0.0;
-    g_msInv = 0.0;
-    g_psnr = -1.0;
-    g_mse = -1.0;
+    g_msFwd = g_msInv = 0.0;
+    g_psnr = g_mse = -1.0;
     g_maxErr = -1;
-
-    stbi_image_free(pixels);
     InvalidateRect(hwnd, nullptr, TRUE);
 }
 
@@ -86,13 +89,13 @@ void DoForward(HWND hwnd) {
         return;
     }
 
-    auto t0 = std::chrono::high_resolution_clock::now();
+    const auto start = std::chrono::high_resolution_clock::now();
     if (!FFT2D_OpenCL(g_spectrum, g_padW, g_padH, false)) {
         MessageBoxA(hwnd, LastOpenCLError(), "OpenCL", MB_ICONERROR);
         return;
     }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    g_msFwd = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const auto finish = std::chrono::high_resolution_clock::now();
+    g_msFwd = std::chrono::duration<double, std::milli>(finish - start).count();
     InvalidateRect(hwnd, nullptr, TRUE);
 }
 
@@ -103,44 +106,41 @@ void DoInverse(HWND hwnd) {
     }
 
     ComplexVec restored = g_spectrum;
-    auto t0 = std::chrono::high_resolution_clock::now();
+    const auto start = std::chrono::high_resolution_clock::now();
     if (!FFT2D_OpenCL(restored, g_padW, g_padH, true)) {
         MessageBoxA(hwnd, LastOpenCLError(), "OpenCL", MB_ICONERROR);
         return;
     }
-    auto t1 = std::chrono::high_resolution_clock::now();
-    g_msInv = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const auto finish = std::chrono::high_resolution_clock::now();
+    g_msInv = std::chrono::duration<double, std::milli>(finish - start).count();
 
     g_output.W = g_padW;
     g_output.H = g_padH;
     g_output.pixels.assign(static_cast<size_t>(g_padW) * static_cast<size_t>(g_padH), 0);
-
     for (size_t i = 0; i < restored.size(); ++i) {
-        double v = restored[i].real() * 255.0;
-        if (v < 0.0) v = 0.0;
-        if (v > 255.0) v = 255.0;
-        g_output.pixels[i] = static_cast<uint8_t>(v + 0.5);
+        const double value = std::clamp(restored[i].real() * 255.0, 0.0, 255.0);
+        g_output.pixels[i] = static_cast<uint8_t>(value + 0.5);
     }
 
-    double sum = 0.0;
-    int maxErr = 0;
-    long count = 0;
+    double errorSum = 0.0;
+    int maxError = 0;
+    long pixelCount = 0;
     for (int y = 0; y < g_origH; ++y) {
         for (int x = 0; x < g_origW; ++x) {
-            int a = g_input.pixels[static_cast<size_t>(y) * g_origW + x];
-            int b = g_output.pixels[static_cast<size_t>(y) * g_padW + x];
-            int diff = std::abs(a - b);
-            maxErr = std::max(maxErr, diff);
-            sum += diff;
-            ++count;
+            const int original = g_input.pixels[static_cast<size_t>(y) * g_origW + x];
+            const int result = g_output.pixels[static_cast<size_t>(y) * g_padW + x];
+            const int error = std::abs(original - result);
+            maxError = std::max(maxError, error);
+            errorSum += error;
+            ++pixelCount;
         }
     }
 
-    if (count > 0) {
-        g_mse = sum / count;
+    if (pixelCount > 0) {
+        g_mse = errorSum / pixelCount;
         g_psnr = 20.0 * std::log10(255.0 / (std::sqrt(g_mse) + 1e-12));
     }
-    g_maxErr = maxErr;
+    g_maxErr = maxError;
     InvalidateRect(hwnd, nullptr, TRUE);
 }
 
@@ -148,16 +148,11 @@ void DoReset(HWND hwnd) {
     if (g_origW == 0 || g_origH == 0) {
         g_spectrum.clear();
         g_output = Image{};
-        g_psnr = -1.0;
-        g_mse = -1.0;
-        g_maxErr = -1;
-        InvalidateRect(hwnd, nullptr, TRUE);
-        return;
+    } else {
+        ResetSpectrum();
+        g_output = Image{};
     }
-    ResetSpectrum();
-    g_output = Image{};
-    g_psnr = -1.0;
-    g_mse = -1.0;
+    g_psnr = g_mse = -1.0;
     g_maxErr = -1;
     InvalidateRect(hwnd, nullptr, TRUE);
 }
@@ -168,7 +163,7 @@ void SaveResult(HWND hwnd) {
         return;
     }
 
-    OPENFILENAMEW ofn = {};
+    OPENFILENAMEW ofn{};
     WCHAR file[MAX_PATH] = L"";
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -179,9 +174,11 @@ void SaveResult(HWND hwnd) {
     ofn.Flags = OFN_OVERWRITEPROMPT;
     if (!GetSaveFileNameW(&ofn)) return;
 
-    char utf8[MAX_PATH * 3] = {};
+    char utf8[MAX_PATH * 3]{};
     WideCharToMultiByte(CP_UTF8, 0, file, -1, utf8, sizeof(utf8), nullptr, nullptr);
-    stbi_write_png(utf8, g_output.W, g_output.H, 1, g_output.pixels.data(), g_output.W);
+    if (!stbi_write_png(utf8, g_output.W, g_output.H, 1, g_output.pixels.data(), g_output.W)) {
+        MessageBoxW(hwnd, L"Не удалось сохранить PNG.", L"Ошибка", MB_ICONERROR);
+    }
 }
 
 void DrawAll(HWND hwnd, HDC hdc) {
@@ -197,7 +194,6 @@ void DrawAll(HWND hwnd, HDC hdc) {
 
     RECT leftTitle{0, 0, paneWidth, 20};
     DrawTextW(hdc, L"Исходное", -1, &leftTitle, DT_CENTER);
-
     RECT rightTitle{paneWidth, 0, width, 20};
     DrawTextW(hdc, L"Восстановленное", -1, &rightTitle, DT_CENTER);
 
@@ -221,31 +217,121 @@ void DrawAll(HWND hwnd, HDC hdc) {
     MoveToEx(hdc, paneWidth, 20, nullptr);
     LineTo(hdc, paneWidth, height - infoHeight);
 
-    WCHAR buffer[512] = {};
-    swprintf_s(buffer, L"Размер: %dx%d (padding: %dx%d) | Прямое: %.2f мс | Обратное: %.2f мс",
+    WCHAR text[512]{};
+    swprintf_s(text, L"Размер: %dx%d (padding: %dx%d) | Прямое: %.2f мс | Обратное: %.2f мс",
         g_origW, g_origH, g_padW, g_padH, g_msFwd, g_msInv);
     RECT infoRect{10, height - infoHeight + 6, width - 10, height - 20};
-    DrawTextW(hdc, buffer, -1, &infoRect, DT_LEFT);
+    DrawTextW(hdc, text, -1, &infoRect, DT_LEFT);
 
     if (g_psnr >= 0.0) {
-        swprintf_s(buffer, L"PSNR: %.2f дБ | MSE: %.4f | max error: %d",
-            g_psnr, g_mse, g_maxErr);
+        swprintf_s(text, L"PSNR: %.2f дБ | MSE: %.4f | макс. ошибка: %d", g_psnr, g_mse, g_maxErr);
         infoRect.top += 22;
         infoRect.bottom += 22;
-        DrawTextW(hdc, buffer, -1, &infoRect, DT_LEFT);
+        DrawTextW(hdc, text, -1, &infoRect, DT_LEFT);
 
-        if (g_psnr > 40.0) {
-            SetTextColor(hdc, RGB(0, 140, 0));
-            infoRect.top += 22;
-            infoRect.bottom += 22;
-            DrawTextW(hdc, L"✓ БПФ работает корректно (PSNR > 40 дБ)", -1, &infoRect, DT_LEFT);
-        } else {
-            SetTextColor(hdc, RGB(200, 0, 0));
-            infoRect.top += 22;
-            infoRect.bottom += 22;
-            DrawTextW(hdc, L"✗ Проверьте алгоритм (PSNR < 40 дБ)", -1, &infoRect, DT_LEFT);
-        }
+        SetTextColor(hdc, g_psnr > 40.0 ? RGB(0, 140, 0) : RGB(200, 0, 0));
+        infoRect.top += 22;
+        infoRect.bottom += 22;
+        DrawTextW(hdc, g_psnr > 40.0
+            ? L"✓ БПФ работает корректно (PSNR > 40 дБ)"
+            : L"✗ Проверьте алгоритм (PSNR < 40 дБ)", -1, &infoRect, DT_LEFT);
     }
+}
+
+ATOM MyRegisterClass(HINSTANCE instance) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = instance;
+    wc.hIcon = LoadIcon(instance, MAKEINTRESOURCE(IDI_WINOPENCL));
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = g_windowClass;
+    wc.hIconSm = LoadIcon(instance, MAKEINTRESOURCE(IDI_SMALL));
+    return RegisterClassExW(&wc);
+}
+
+BOOL InitInstance(HINSTANCE instance, int cmdShow) {
+    g_hInst = instance;
+    HWND hwnd = CreateWindowW(g_windowClass, L"FFT OpenCL — image", WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, 0, 1000, 700, nullptr, nullptr, instance, nullptr);
+    if (!hwnd) return FALSE;
+
+    HMENU menu = CreateMenu();
+    HMENU fileMenu = CreatePopupMenu();
+    HMENU processMenu = CreatePopupMenu();
+    HMENU helpMenu = CreatePopupMenu();
+
+    AppendMenuW(fileMenu, MF_STRING, IDM_OPEN, L"&Открыть PNG…\tCtrl+O");
+    AppendMenuW(fileMenu, MF_STRING, IDM_SAVE, L"&Сохранить результат…\tCtrl+S");
+    AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(fileMenu, MF_STRING, IDM_EXIT, L"В&ыход");
+    AppendMenuW(processMenu, MF_STRING, IDM_FFT_FWD, L"&Прямое БПФ\tF5");
+    AppendMenuW(processMenu, MF_STRING, IDM_FFT_INV, L"&Обратное БПФ\tF7");
+    AppendMenuW(processMenu, MF_STRING, IDM_RESET, L"&Сброс");
+    AppendMenuW(helpMenu, MF_STRING, IDM_ABOUT, L"&О программе");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu), L"&Файл");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(processMenu), L"&Обработка");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu), L"&Справка");
+    SetMenu(hwnd, menu);
+
+    ShowWindow(hwnd, cmdShow);
+    UpdateWindow(hwnd);
+    return TRUE;
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDM_OPEN: OpenImage(hwnd); break;
+        case IDM_SAVE: SaveResult(hwnd); break;
+        case IDM_FFT_FWD: DoForward(hwnd); break;
+        case IDM_FFT_INV: DoInverse(hwnd); break;
+        case IDM_RESET: DoReset(hwnd); break;
+        case IDM_ABOUT: DialogBox(g_hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, About); break;
+        case IDM_EXIT: DestroyWindow(hwnd); break;
+        default: return DefWindowProc(hwnd, message, wParam, lParam);
+        }
+        return 0;
+
+    case WM_KEYDOWN:
+        if (GetKeyState(VK_CONTROL) & 0x8000) {
+            if (wParam == 'O') OpenImage(hwnd);
+            else if (wParam == 'S') SaveResult(hwnd);
+        } else if (wParam == VK_F5) {
+            DoForward(hwnd);
+        } else if (wParam == VK_F7) {
+            DoInverse(hwnd);
+        }
+        return 0;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        DrawAll(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+
+    default:
+        return DefWindowProc(hwnd, message, wParam, lParam);
+    }
+}
+
+INT_PTR CALLBACK About(HWND dlg, UINT message, WPARAM wParam, LPARAM lParam) {
+    UNREFERENCED_PARAMETER(lParam);
+    if (message == WM_INITDIALOG) return TRUE;
+    if (message == WM_COMMAND && (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL)) {
+        EndDialog(dlg, LOWORD(wParam));
+        return TRUE;
+    }
+    return FALSE;
 }
 }
 
@@ -267,105 +353,4 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
         }
     }
     return static_cast<int>(msg.wParam);
-}
-
-ATOM MyRegisterClass(HINSTANCE instance) {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(WNDCLASSEX);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = instance;
-    wc.hIcon = LoadIcon(instance, MAKEINTRESOURCE(IDI_WINOPENCL));
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    wc.lpszClassName = g_windowClass;
-    wc.hIconSm = LoadIcon(wc.hInstance, MAKEINTRESOURCE(IDI_SMALL));
-    return RegisterClassExW(&wc);
-}
-
-BOOL InitInstance(HINSTANCE instance, int cmdShow) {
-    g_hInst = instance;
-    HWND hwnd = CreateWindowW(g_windowClass, L"FFT OpenCL — image", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, 0, 1000, 700, nullptr, nullptr, instance, nullptr);
-    if (!hwnd) return FALSE;
-
-    HMENU menu = CreateMenu();
-    HMENU fileMenu = CreatePopupMenu();
-    HMENU processMenu = CreatePopupMenu();
-    HMENU helpMenu = CreatePopupMenu();
-
-    AppendMenuW(fileMenu, MF_STRING, IDM_OPEN, L"&Open PNG…\tCtrl+O");
-    AppendMenuW(fileMenu, MF_STRING, IDM_SAVE, L"&Save result…\tCtrl+S");
-    AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(fileMenu, MF_STRING, IDM_EXIT, L"E&xit");
-    AppendMenuW(processMenu, MF_STRING, IDM_FFT_FWD, L"&Forward FFT\tF5");
-    AppendMenuW(processMenu, MF_STRING, IDM_FFT_INV, L"&Inverse FFT\tF7");
-    AppendMenuW(processMenu, MF_STRING, IDM_RESET, L"&Reset");
-    AppendMenuW(helpMenu, MF_STRING, IDM_ABOUT, L"&About");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu), L"&File");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(processMenu), L"&Process");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu), L"&Help");
-    SetMenu(hwnd, menu);
-
-    ShowWindow(hwnd, cmdShow);
-    UpdateWindow(hwnd);
-    return TRUE;
-}
-
-LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    switch (message) {
-    case WM_COMMAND: {
-        const int id = LOWORD(wParam);
-        switch (id) {
-        case IDM_OPEN: OpenImage(hwnd); break;
-        case IDM_SAVE: SaveResult(hwnd); break;
-        case IDM_FFT_FWD: DoForward(hwnd); break;
-        case IDM_FFT_INV: DoInverse(hwnd); break;
-        case IDM_RESET: DoReset(hwnd); break;
-        case IDM_ABOUT: DialogBox(g_hInst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, About); break;
-        case IDM_EXIT: DestroyWindow(hwnd); break;
-        default: return DefWindowProc(hwnd, message, wParam, lParam);
-        }
-        break;
-    }
-    case WM_KEYDOWN: {
-        if (GetKeyState(VK_CONTROL) & 0x8000) {
-            if (wParam == 'O') OpenImage(hwnd);
-            else if (wParam == 'S') SaveResult(hwnd);
-        } else if (wParam == VK_F5) {
-            DoForward(hwnd);
-        } else if (wParam == VK_F7) {
-            DoInverse(hwnd);
-        }
-        break;
-    }
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hwnd, &ps);
-        DrawAll(hwnd, hdc);
-        EndPaint(hwnd, &ps);
-        break;
-    }
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        break;
-    default:
-        return DefWindowProc(hwnd, message, wParam, lParam);
-    }
-    return 0;
-}
-
-INT_PTR CALLBACK About(HWND dlg, UINT message, WPARAM wParam, LPARAM lParam) {
-    UNREFERENCED_PARAMETER(lParam);
-    switch (message) {
-    case WM_INITDIALOG:
-        return TRUE;
-    case WM_COMMAND:
-        if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
-            EndDialog(dlg, LOWORD(wParam));
-            return TRUE;
-        }
-        break;
-    }
-    return FALSE;
 }
