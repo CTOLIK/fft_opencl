@@ -1,214 +1,275 @@
 #define CL_TARGET_OPENCL_VERSION 200
 #include "fft_cl.h"
+
 #include <CL/cl.h>
+
+#include <algorithm>
 #include <cstdio>
-#include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
-#include <windows.h>          // ← ДОБАВЛЕНО (для CreateFileW / GetModuleFileNameW)
+#include <windows.h>
 
-int nextPow2(int n) { int p = 1; while (p < n) p <<= 1; return p; }
+namespace {
+std::string g_lastError;
 
-static std::string g_lastErr;
-const char* LastOpenCLError() { return g_lastErr.c_str(); }
+std::string ReadKernelFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
 
-// ===== НАДЁЖНОЕ ЧТЕНИЕ fft.cl (wide-путь, UTF-8 дружелюбно) =====
-static std::string ReadFileUtf8(const std::wstring& widePath) {
-    HANDLE h = CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        WCHAR msg[512];
-        _snwprintf_s(msg, _countof(msg), _TRUNCATE,
-            L"CreateFileW FAIL, GetLastError=%lu, path=%s",
-            GetLastError(), widePath.c_str());
-        OutputDebugStringW(msg);
-        OutputDebugStringW(L"\n");
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size)) {
+        CloseHandle(h);
         return {};
     }
-    LARGE_INTEGER size{};
-    GetFileSizeEx(h, &size);
-    std::string data;
-    data.resize((size_t)size.QuadPart);
+
+    std::string data(static_cast<size_t>(size.QuadPart), '\0');
     DWORD read = 0;
-    ReadFile(h, data.data(), (DWORD)data.size(), &read, nullptr);
+    if (size.QuadPart > 0 &&
+        !ReadFile(h, data.data(), static_cast<DWORD>(data.size()), &read, nullptr)) {
+        CloseHandle(h);
+        return {};
+    }
     CloseHandle(h);
     return data;
 }
-// ================================================================
 
-static bool GetDevice(cl_platform_id& plat, cl_device_id& dev) {
-    cl_uint n = 0;
-    if (clGetPlatformIDs(0, nullptr, &n) != CL_SUCCESS || n == 0) {
-        g_lastErr = "Нет OpenCL-платформ. Установите runtime (Intel oneAPI / CUDA / AMD).";
+std::string LoadKernelSource() {
+    WCHAR exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+        return {};
+    }
+
+    WCHAR* slash = wcsrchr(exePath, L'\\');
+    if (slash) *(slash + 1) = 0;
+
+    const std::wstring candidates[] = {
+        std::wstring(exePath) + L"fft.cl",
+        L"fft.cl",
+        L"..\\fft.cl",
+        L"..\\..\\fft.cl",
+        L"..\\..\\..\\fft.cl"
+    };
+
+    for (const auto& candidate : candidates) {
+        std::string source = ReadKernelFile(candidate);
+        if (!source.empty()) return source;
+    }
+    return {};
+}
+
+bool SelectDevice(cl_platform_id& platform, cl_device_id& device) {
+    cl_uint count = 0;
+    if (clGetPlatformIDs(0, nullptr, &count) != CL_SUCCESS || count == 0) {
+        g_lastError = "OpenCL-платформы не найдены.";
         return false;
     }
-    std::vector<cl_platform_id> plats(n);
-    clGetPlatformIDs(n, plats.data(), nullptr);
-    for (auto p : plats) {
-        cl_uint nd = 0;
-        if (clGetDeviceIDs(p, CL_DEVICE_TYPE_ALL, 0, nullptr, &nd) == CL_SUCCESS && nd > 0) {
-            std::vector<cl_device_id> devs(nd);
-            clGetDeviceIDs(p, CL_DEVICE_TYPE_ALL, nd, devs.data(), nullptr);
-            plat = p; dev = devs[0];
-            return true;
+
+    std::vector<cl_platform_id> platforms(count);
+    clGetPlatformIDs(count, platforms.data(), nullptr);
+
+    for (cl_platform_id p : platforms) {
+        cl_uint deviceCount = 0;
+        if (clGetDeviceIDs(p, CL_DEVICE_TYPE_ALL, 0, nullptr, &deviceCount) != CL_SUCCESS || deviceCount == 0) {
+            continue;
         }
+
+        std::vector<cl_device_id> devices(deviceCount);
+        clGetDeviceIDs(p, CL_DEVICE_TYPE_ALL, deviceCount, devices.data(), nullptr);
+        platform = p;
+        device = devices[0];
+        return true;
     }
-    g_lastErr = "Ни одна платформа не вернула устройств";
+
+    g_lastError = "OpenCL-устройства не найдены.";
     return false;
 }
 
-// ---------------- Ядро один раз на весь вызов ----------------
-static bool RunFFT1D(cl_command_queue q, cl_kernel kern, cl_mem buf,
-    int N, int logN, float sign,
-    size_t global, size_t local)
-{
-    cl_int nN = N, lN = logN;
-    cl_int err;
-    clSetKernelArg(kern, 0, sizeof(cl_mem), &buf);
-    clSetKernelArg(kern, 1, sizeof(cl_int), &nN);
-    clSetKernelArg(kern, 2, sizeof(cl_int), &lN);
-    clSetKernelArg(kern, 3, sizeof(cl_float), &sign);
+bool Run1DFFT(cl_command_queue queue, cl_kernel kernel, cl_mem buffer,
+    int length, int log2Length, float sign) {
+    cl_int n = length;
+    cl_int logN = log2Length;
+    cl_float s = sign;
 
-    size_t g[1] = { global };
-    size_t l[1] = { local };
-    err = clEnqueueNDRangeKernel(q, kern, 1, nullptr, g, l, 0, nullptr, nullptr);
-    if (err != CL_SUCCESS) { g_lastErr = "clEnqueueNDRangeKernel failed"; return false; }
-    clFinish(q);
+    cl_int err = clSetKernelArg(kernel, 0, sizeof(cl_mem), &buffer);
+    if (err != CL_SUCCESS) {
+        g_lastError = "clSetKernelArg #1 failed";
+        return false;
+    }
+    err = clSetKernelArg(kernel, 1, sizeof(cl_int), &n);
+    if (err != CL_SUCCESS) {
+        g_lastError = "clSetKernelArg #2 failed";
+        return false;
+    }
+    err = clSetKernelArg(kernel, 2, sizeof(cl_int), &logN);
+    if (err != CL_SUCCESS) {
+        g_lastError = "clSetKernelArg #3 failed";
+        return false;
+    }
+    err = clSetKernelArg(kernel, 3, sizeof(cl_float), &s);
+    if (err != CL_SUCCESS) {
+        g_lastError = "clSetKernelArg #4 failed";
+        return false;
+    }
+
+    size_t local = std::min<size_t>(1024, static_cast<size_t>(length));
+    if (local == 0) local = 1;
+    size_t global = static_cast<size_t>(length);
+
+    err = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        g_lastError = "clEnqueueNDRangeKernel failed";
+        return false;
+    }
+
+    clFinish(queue);
     return true;
 }
+}
 
-// ---------------- FFT 2D на GPU ----------------
-bool fft2D_OpenCL(ComplexVec& img, int W, int H, bool invert) {
-    g_lastErr.clear();
-    if (W > 1024 || H > 1024) { g_lastErr = "W,H ≤ 1024"; return false; }
+int NextPow2(int value) {
+    int result = 1;
+    while (result < value) result <<= 1;
+    return result;
+}
 
-    cl_platform_id plat; cl_device_id dev;
-    if (!GetDevice(plat, dev)) return false;
+const char* LastOpenCLError() {
+    return g_lastError.c_str();
+}
 
-    char dname[256]; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof(dname), dname, nullptr);
-    printf("OpenCL device: %s  [%s, W=%d H=%d]\n", dname, invert ? "inverse" : "forward", W, H);
+bool FFT2D_OpenCL(ComplexVec& data, int width, int height, bool inverse) {
+    g_lastError.clear();
 
-    cl_int err;
-    cl_context ctx = clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &err);
-    if (!ctx) { g_lastErr = "clCreateContext failed"; return false; }
-
-    cl_command_queue q = clCreateCommandQueueWithProperties(ctx, dev, nullptr, &err);
-    if (!q) { g_lastErr = "clCreateCommandQueue failed"; return false; }
-
-    // ===== ЧТЕНИЕ fft.cl с fallback (без абсолютных путей) =====
-    std::wstring clPath;
-
-    // 1. Сначала — ТОЧНО рядом с .exe
-    {
-        WCHAR exePath[MAX_PATH];
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        WCHAR* slash = wcsrchr(exePath, L'\\');
-        if (slash) *(slash + 1) = 0;
-        clPath = std::wstring(exePath) + L"fft.cl";
-        OutputDebugStringW(L"Try (exe folder): ");
-        OutputDebugStringW(clPath.c_str());
-        OutputDebugStringW(L"\n");
-    }
-
-    std::string src = ReadFileUtf8(clPath);
-
-    // 2. Fallback — относительно cwd
-    if (src.empty()) {
-        src = ReadFileUtf8(L"fft.cl");
-    }
-
-    // 3. Fallback — из папки проекта (на 1-3 уровня выше .exe)
-    if (src.empty()) {
-        for (const wchar_t* rel : { L"..\\fft.cl", L"..\\..\\fft.cl", L"..\\..\\..\\fft.cl" }) {
-            src = ReadFileUtf8(rel);
-            if (!src.empty()) {
-                OutputDebugStringW(L"found via rel: ");
-                OutputDebugStringW(rel);
-                OutputDebugStringW(L"\n");
-                break;
-            }
-        }
-    }
-
-    if (src.empty()) {
-        g_lastErr = "Не удалось прочитать fft.cl (рядом с .exe, cwd, папка проекта).";
+    if (width <= 0 || height <= 0 || width > 1024 || height > 1024) {
+        g_lastError = "Размер изображения должен быть 1..1024x1..1024.";
         return false;
     }
 
-    {
-        WCHAR dbg[64];
-        _snwprintf_s(dbg, _countof(dbg), _TRUNCATE, L"src.size() = %zu\n", src.size());
-        OutputDebugStringW(dbg);
+    cl_platform_id platform = nullptr;
+    cl_device_id device = nullptr;
+    if (!SelectDevice(platform, device)) {
+        return false;
     }
-    // ==========================================================
 
-    const char* sptr = src.c_str(); size_t slen = src.size();
-    cl_program prog = clCreateProgramWithSource(ctx, 1, &sptr, &slen, &err);
-    err = clBuildProgram(prog, 1, &dev, "-cl-std=CL1.2", nullptr, nullptr);
+    cl_int err = 0;
+    cl_context context = clCreateContext(nullptr, 1, &device, nullptr, nullptr, &err);
+    if (!context) {
+        g_lastError = "clCreateContext failed";
+        return false;
+    }
+
+    cl_command_queue queue = clCreateCommandQueueWithProperties(context, device, nullptr, &err);
+    if (!queue) {
+        g_lastError = "clCreateCommandQueue failed";
+        clReleaseContext(context);
+        return false;
+    }
+
+    std::string source = LoadKernelSource();
+    if (source.empty()) {
+        g_lastError = "Не удалось найти fft.cl рядом с exe или в рабочей папке.";
+        clReleaseCommandQueue(queue);
+        clReleaseContext(context);
+        return false;
+    }
+
+    const char* sourcePtr = source.c_str();
+    size_t sourceSize = source.size();
+    cl_program program = clCreateProgramWithSource(context, 1, &sourcePtr, &sourceSize, &err);
+    if (!program) {
+        g_lastError = "clCreateProgramWithSource failed";
+        clReleaseCommandQueue(queue);
+        clReleaseContext(context);
+        return false;
+    }
+
+    err = clBuildProgram(program, 1, &device, "-cl-std=CL1.2", nullptr, nullptr);
     if (err != CL_SUCCESS) {
-        size_t lsz = 0;
-        clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &lsz);
-        std::string log(lsz, '\0');
-        clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, lsz, log.data(), nullptr);
-        g_lastErr = "Ошибка компиляции ядра:\n" + log;
+        size_t logSize = 0;
+        clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &logSize);
+        std::string log(logSize, '\0');
+        clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, logSize, log.data(), nullptr);
+        g_lastError = "Ошибка компиляции OpenCL-ядра:\n" + log;
+        clReleaseProgram(program);
+        clReleaseCommandQueue(queue);
+        clReleaseContext(context);
         return false;
     }
-    cl_kernel kern = clCreateKernel(prog, "fft1D", &err);
-    if (!kern) { g_lastErr = "Нет ядра fft1D"; return false; }
 
-    size_t ne = (size_t)W * H;
-    size_t nb = ne * sizeof(cl_float2);
-    std::vector<cl_float2> host(ne);
-    for (size_t i = 0; i < ne; ++i)
-        host[i] = { (float)img[i].real(), (float)img[i].imag() };
-
-    cl_mem buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, nb, host.data(), &err);
-    if (!buf) { g_lastErr = "clCreateBuffer failed"; return false; }
-
-    int logW = 0; while ((1 << logW) < W) ++logW;
-    int logH = 0; while ((1 << logH) < H) ++logH;
-    float sign = invert ? +1.0f : -1.0f;
-
-    // ---- 1) строки: W нитей × H блоков ----
-    if (!RunFFT1D(q, kern, buf, W, logW, sign, (size_t)W * H, (size_t)W)) return false;
-
-    // ---- 2) транспонировать ----
-    clEnqueueReadBuffer(q, buf, CL_TRUE, 0, nb, host.data(), 0, nullptr, nullptr);
-    std::vector<cl_float2> T(ne);
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x)
-            T[(size_t)x * H + y] = host[(size_t)y * W + x];
-    clEnqueueWriteBuffer(q, buf, CL_TRUE, 0, nb, T.data(), 0, nullptr, nullptr);
-
-    // ---- 3) столбцы: теперь "строки" длиной H, H нитей × W блоков ----
-    if (!RunFFT1D(q, kern, buf, H, logH, sign, (size_t)H * W, (size_t)H)) return false;
-
-    // ---- 4) транспонировать обратно + при invert разделить на W*H ----
-    clEnqueueReadBuffer(q, buf, CL_TRUE, 0, nb, T.data(), 0, nullptr, nullptr);
-    float norm = invert ? 1.0f / ((float)W * (float)H) : 1.0f;
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x) {
-            cl_float2 v = T[(size_t)x * H + y];
-            img[(size_t)y * W + x] = Complex(v.x * norm, v.y * norm);
-        }
-
-    {
-        float mn = 1e30f, mx = -1e30f;
-        for (size_t i = 0; i < ne; ++i) {
-            float v = (float)img[i].real();
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
-        }
-        printf("  [%s] min=%.4f max=%.4f  norm=1/%g\n",
-            invert ? "inv" : "fwd", mn, mx, (invert ? (float)W * H : 1.0f));
+    cl_kernel kernel = clCreateKernel(program, "fft1D", &err);
+    if (!kernel) {
+        g_lastError = "Нет ядра fft1D в OpenCL-скрипте.";
+        clReleaseProgram(program);
+        clReleaseCommandQueue(queue);
+        clReleaseContext(context);
+        return false;
     }
 
-    clReleaseMemObject(buf);
-    clReleaseKernel(kern);
-    clReleaseProgram(prog);
-    clReleaseCommandQueue(q);
-    clReleaseContext(ctx);
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::vector<cl_float2> host(total);
+    for (size_t i = 0; i < total; ++i) {
+        host[i].x = static_cast<float>(data[i].real());
+        host[i].y = static_cast<float>(data[i].imag());
+    }
+
+    cl_mem buffer = clCreateBuffer(context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+        total * sizeof(cl_float2), host.data(), &err);
+    if (!buffer) {
+        g_lastError = "clCreateBuffer failed";
+        clReleaseKernel(kernel);
+        clReleaseProgram(program);
+        clReleaseCommandQueue(queue);
+        clReleaseContext(context);
+        return false;
+    }
+
+    const int logW = [] (int v) {
+        int r = 0; while ((1 << r) < v) ++r; return r; }(width);
+    const int logH = [] (int v) {
+        int r = 0; while ((1 << r) < v) ++r; return r; }(height);
+    const float sign = inverse ? 1.0f : -1.0f;
+
+    if (!Run1DFFT(queue, kernel, buffer, width, logW, sign)) {
+        clReleaseMemObject(buffer);
+        clReleaseKernel(kernel);
+        clReleaseProgram(program);
+        clReleaseCommandQueue(queue);
+        clReleaseContext(context);
+        return false;
+    }
+
+    clEnqueueReadBuffer(queue, buffer, CL_TRUE, 0, total * sizeof(cl_float2), host.data(), 0, nullptr, nullptr);
+    std::vector<cl_float2> transposed(total);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            transposed[static_cast<size_t>(x) * height + y] = host[static_cast<size_t>(y) * width + x];
+        }
+    }
+    clEnqueueWriteBuffer(queue, buffer, CL_TRUE, 0, total * sizeof(cl_float2), transposed.data(), 0, nullptr, nullptr);
+
+    if (!Run1DFFT(queue, kernel, buffer, height, logH, sign)) {
+        clReleaseMemObject(buffer);
+        clReleaseKernel(kernel);
+        clReleaseProgram(program);
+        clReleaseCommandQueue(queue);
+        clReleaseContext(context);
+        return false;
+    }
+
+    clEnqueueReadBuffer(queue, buffer, CL_TRUE, 0, total * sizeof(cl_float2), transposed.data(), 0, nullptr, nullptr);
+
+    const float norm = inverse ? 1.0f / static_cast<float>(width * height) : 1.0f;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const cl_float2 v = transposed[static_cast<size_t>(x) * height + y];
+            data[static_cast<size_t>(y) * width + x] = Complex(v.x * norm, v.y * norm);
+        }
+    }
+
+    clReleaseMemObject(buffer);
+    clReleaseKernel(kernel);
+    clReleaseProgram(program);
+    clReleaseCommandQueue(queue);
+    clReleaseContext(context);
     return true;
 }

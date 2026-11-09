@@ -1,11 +1,14 @@
 #pragma once
-#include <windows.h>          // ← ЭТА СТРОКА ДОЛЖНА БЫТЬ ДО ВСЕХ ОБЪЯВЛЕНИЙ
+
 #include <vector>
 #include <cstdint>
+#include <windows.h>
 
 struct Image {
-    int W = 0, H = 0;
+    int W = 0;
+    int H = 0;
     std::vector<uint8_t> pixels;
+
     void LoadFromGrayscale(const uint8_t* src, int w, int h);
 };
 
